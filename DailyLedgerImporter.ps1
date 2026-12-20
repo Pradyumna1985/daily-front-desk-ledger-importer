@@ -17,6 +17,11 @@ $script:NsRel = 'http://schemas.openxmlformats.org/officeDocument/2006/relations
 $script:NsPkgRel = 'http://schemas.openxmlformats.org/package/2006/relationships'
 $script:ProgressForm = $null
 $script:ProgressLabel = $null
+$script:PaymentMethodAliases = [ordered]@{
+    CASH = @('CASH','CSH','CAHS','CASSH','CASHH','CASJ','CASH MILA','C A S H','NAGAD','NAQAD')
+    CARD = @('CARD','CRD','CARDD','CARRD','CARD SWIPE','CREDIT CARD','DEBIT CARD','CC','DC','POS','POS MACHINE','CARD MACHINE','SWIPE','HDFC CARD','SBI CARD','CREDIT','DEBIT')
+    UPI  = @('UPI','U P I','GPAY','G PAY','GOOGLE PAY','PHONEPE','PHONE PE','PAYTM','BHIM','QR','QR SCAN','SCAN','ONLINE','ONLINE PAYMENT','BANK','NEFT','IMPS','RTGS','TRANSFER','BANK TRANSFER','AMAZON PAY')
+}
 
 function Show-Message {
     param([string]$Text, [string]$Title = 'Daily Ledger Import', [string]$Icon = 'Information')
@@ -319,22 +324,398 @@ function Convert-SourceTime {
     return $null
 }
 
-function Get-PaymentCategory {
-    param([string]$Value)
-    $display = (($Value.Trim() -replace '\s+', ' ').ToUpperInvariant())
-    $normalized = $display -replace '[^A-Z0-9]', ''
-    $categories = New-Object 'System.Collections.Generic.List[string]'
-    if ($normalized -match 'CASH') { [void]$categories.Add('CASH') }
-    if ($normalized -match 'CARD|CREDIT|DEBIT|POS|SWIPE') { [void]$categories.Add('CARD') }
-    if ($normalized -match 'UPI|BANK|NEFT|RTGS|IMPS|GPAY|GOOGLEPAY|PAYTM|PHONEPE|BHIM|QR|ONLINE') { [void]$categories.Add('UPI') }
-    $distinct = @($categories | Select-Object -Unique)
-    if ($distinct.Count -eq 1) {
-        return [pscustomobject]@{ Category = $distinct[0]; Display = $display; Error = $null }
+function Get-PaymentEditDistance {
+    param([string]$Left, [string]$Right)
+    $leftText = $Left.ToUpperInvariant()
+    $rightText = $Right.ToUpperInvariant()
+    $previous = New-Object 'int[]' ($rightText.Length + 1)
+    for ($j = 0; $j -le $rightText.Length; $j++) { $previous[$j] = $j }
+    $previousPrevious = $null
+
+    for ($i = 1; $i -le $leftText.Length; $i++) {
+        $current = New-Object 'int[]' ($rightText.Length + 1)
+        $current[0] = $i
+        for ($j = 1; $j -le $rightText.Length; $j++) {
+            $cost = if ($leftText[$i - 1] -eq $rightText[$j - 1]) { 0 } else { 1 }
+            $best = [Math]::Min([Math]::Min($previous[$j] + 1, $current[$j - 1] + 1), $previous[$j - 1] + $cost)
+            if ($i -gt 1 -and $j -gt 1 -and $null -ne $previousPrevious -and
+                $leftText[$i - 1] -eq $rightText[$j - 2] -and $leftText[$i - 2] -eq $rightText[$j - 1]) {
+                $best = [Math]::Min($best, $previousPrevious[$j - 2] + 1)
+            }
+            $current[$j] = [int]$best
+        }
+        $previousPrevious = $previous
+        $previous = $current
     }
-    if ($distinct.Count -gt 1) {
-        return [pscustomobject]@{ Category = $null; Display = $display; Error = 'Mixed payment mode; the amount cannot be split safely.' }
+    return [int]$previous[$rightText.Length]
+}
+
+function Get-CanonicalPaymentMethod {
+    param([string]$Token)
+    $normalized = ($Token -replace '[^A-Z0-9]', '').ToUpperInvariant()
+    if (-not $normalized) { return $null }
+
+    foreach ($method in $script:PaymentMethodAliases.Keys) {
+        foreach ($alias in $script:PaymentMethodAliases[$method]) {
+            if ($alias -match '\s') { continue }
+            $aliasToken = ($alias -replace '[^A-Z0-9]', '').ToUpperInvariant()
+            if ($normalized -eq $aliasToken) { return [string]$method }
+        }
     }
-    return [pscustomobject]@{ Category = $null; Display = $display; Error = 'Unrecognized payment mode.' }
+
+    $limit = 0
+    if ($normalized.Length -eq 4) { $limit = 1 }
+    elseif ($normalized.Length -ge 5) { $limit = 2 }
+    if ($limit -eq 0) { return $null }
+
+    $bestMethod = $null
+    $bestDistance = [int]::MaxValue
+    $hasTie = $false
+    foreach ($method in $script:PaymentMethodAliases.Keys) {
+        foreach ($alias in $script:PaymentMethodAliases[$method]) {
+            if ($alias -match '\s') { continue }
+            $aliasToken = ($alias -replace '[^A-Z0-9]', '').ToUpperInvariant()
+            $distance = Get-PaymentEditDistance $normalized $aliasToken
+            if ($distance -le $limit -and $distance -lt $bestDistance) {
+                $bestMethod = [string]$method
+                $bestDistance = $distance
+                $hasTie = $false
+            } elseif ($distance -eq $bestDistance -and $distance -le $limit -and $bestMethod -and $bestMethod -ne $method) {
+                $hasTie = $true
+            }
+        }
+    }
+    if ($hasTie) { return $null }
+    return $bestMethod
+}
+
+function ConvertTo-NormalizedPaymentText {
+    param([string]$Text)
+    $value = ([string]$Text).ToUpperInvariant()
+    $value = $value -replace '[\u20B9]', ' '
+    $value = $value -replace '\bINR\b|\bRS\.?\b', ' '
+    $value = $value -replace '(?<=\d),(?=\d)', ''
+    $value = $value -replace '\bLAST\s*4\b', 'LASTFOURIGNORE'
+    $value = $value -replace '\bC\s*A\s*S\s*H\b', 'CASH'
+    $value = $value -replace '\bC\s*A\s*R\s*D\b', 'CARD'
+    $value = $value -replace '\bU\s*P\s*I\b', 'UPI'
+    $value = $value -replace '[\(\)\[\]\{\}<>]', ' '
+    $value = $value -replace '[-:=]', ' '
+    $value = $value -replace '[+&,/;|]', ' | '
+    $value = $value -replace '\b(?:AND|N|AUR)\b', ' | '
+
+    $phraseAliases = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($method in $script:PaymentMethodAliases.Keys) {
+        foreach ($alias in $script:PaymentMethodAliases[$method]) {
+            if ($alias -match '\s') {
+                [void]$phraseAliases.Add([pscustomobject]@{ Method = [string]$method; Alias = [string]$alias })
+            }
+        }
+    }
+    foreach ($phrase in @($phraseAliases | Sort-Object @{ Expression = { $_.Alias.Length }; Descending = $true })) {
+        $pattern = [regex]::Escape($phrase.Alias.Trim()) -replace '\\ ', '\s+'
+        $pattern = '(?<![A-Z0-9])' + $pattern + '(?![A-Z0-9])'
+        $value = [regex]::Replace($value, $pattern, [string]$phrase.Method)
+    }
+
+    $kMatches = [regex]::Matches($value, '(?<number>\d+(?:\.\d+)?)\s*K(?![A-Z])')
+    for ($index = $kMatches.Count - 1; $index -ge 0; $index--) {
+        $match = $kMatches[$index]
+        $number = [decimal]0
+        if ([decimal]::TryParse($match.Groups['number'].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+            $replacement = ($number * [decimal]1000).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)
+            $value = $value.Remove($match.Index, $match.Length).Insert($match.Index, $replacement)
+        }
+    }
+
+    $value = [regex]::Replace($value, '([A-Z])(?=\d)', '$1 ')
+    $value = [regex]::Replace($value, '(?<=\d)(?=[A-Z])', ' ')
+    return (($value -replace '\s+', ' ').Trim())
+}
+
+function Get-PaymentTextAnalysis {
+    param([string]$Text)
+    $normalized = ConvertTo-NormalizedPaymentText $Text
+    $methods = New-Object 'System.Collections.Generic.List[string]'
+    $methodOccurrences = New-Object 'System.Collections.Generic.List[object]'
+    $parts = New-Object 'System.Collections.Generic.List[object]'
+    $unknown = New-Object 'System.Collections.Generic.List[string]'
+    $ambiguous = (([string]$Text) -match '(?i)(?<!\d)50\s*-\s*50(?!\d)')
+    $remainderMentioned = $false
+    $pairingAmbiguous = $false
+    $segments = @($normalized -split '\|')
+    $ignoreWords = @('REF','TXN','UTR','ID','NO','INV','BILL','LASTFOURIGNORE','ENDING','XX')
+    $fillerWords = @('PAYMENT','MODE','METHOD','AMOUNT','AMT','VALUE','TOTAL','PAID','ON','TO','THE','FROM','BY','FOR','DIGITS','NUMBER','REMARK','REMARKS','COMMENT','COMMENTS','DETAIL','DETAILS')
+    $remainderWords = @('REST','REMAINING','BALANCE','BAL','BAKI','BAAKI')
+
+    for ($segmentIndex = 0; $segmentIndex -lt $segments.Count; $segmentIndex++) {
+        $matches = [regex]::Matches([string]$segments[$segmentIndex], '[A-Z]+|\d+(?:\.\d+)?')
+        $segmentMethods = New-Object 'System.Collections.Generic.List[object]'
+        $segmentNumbers = New-Object 'System.Collections.Generic.List[object]'
+        $ignoreFollowingNumbers = $false
+        for ($tokenIndex = 0; $tokenIndex -lt $matches.Count; $tokenIndex++) {
+            $token = $matches[$tokenIndex].Value.ToUpperInvariant()
+            if ($token -match '^\d') {
+                if ($ignoreFollowingNumbers) { continue }
+                $digits = $token -replace '[^0-9]', ''
+                if ($digits.Length -gt 7) { continue }
+                $amount = [decimal]0
+                if ([decimal]::TryParse($token, [Globalization.NumberStyles]::Number, [Globalization.CultureInfo]::InvariantCulture, [ref]$amount)) {
+                    [void]$segmentNumbers.Add([pscustomobject]@{ Position = $tokenIndex; Amount = $amount })
+                }
+                continue
+            }
+
+            $method = Get-CanonicalPaymentMethod $token
+            if ($method) {
+                $ignoreFollowingNumbers = $false
+                if (-not $methods.Contains($method)) { [void]$methods.Add($method) }
+                $occurrence = [pscustomobject]@{ Method = $method; Position = $tokenIndex; Segment = $segmentIndex; HasAmount = $false }
+                [void]$segmentMethods.Add($occurrence)
+                [void]$methodOccurrences.Add($occurrence)
+                continue
+            }
+            if ($token -in $ignoreWords) { $ignoreFollowingNumbers = $true; continue }
+            if ($ignoreFollowingNumbers) { continue }
+            if ($token -in $remainderWords) { $remainderMentioned = $true; continue }
+            if ($token -in @('HALF','PART','PARTIAL')) { $ambiguous = $true; continue }
+            if ($token -in $fillerWords) { continue }
+            if (-not $unknown.Contains($token)) { [void]$unknown.Add($token) }
+        }
+
+        $methodBeforeNumberVotes = 0
+        $numberBeforeMethodVotes = 0
+        foreach ($number in $segmentNumbers) {
+            foreach ($occurrence in $segmentMethods) {
+                if ($occurrence.Position -eq ($number.Position - 1)) { $methodBeforeNumberVotes++ }
+                if ($occurrence.Position -eq ($number.Position + 1)) { $numberBeforeMethodVotes++ }
+            }
+        }
+
+        foreach ($number in $segmentNumbers) {
+            $closest = New-Object 'System.Collections.Generic.List[object]'
+            $bestDistance = [int]::MaxValue
+            foreach ($occurrence in $segmentMethods) {
+                $distance = [Math]::Abs([int]$occurrence.Position - [int]$number.Position)
+                if ($distance -lt $bestDistance) {
+                    $closest.Clear()
+                    [void]$closest.Add($occurrence)
+                    $bestDistance = $distance
+                } elseif ($distance -eq $bestDistance) {
+                    [void]$closest.Add($occurrence)
+                }
+            }
+            if ($closest.Count -eq 0) { continue }
+            $chosen = $null
+            if ($closest.Count -eq 1) {
+                $chosen = $closest[0]
+            } elseif ($methodBeforeNumberVotes -gt $numberBeforeMethodVotes) {
+                $preferred = @($closest | Where-Object { $_.Position -lt $number.Position })
+                if ($preferred.Count -eq 1) { $chosen = $preferred[0] }
+            } elseif ($numberBeforeMethodVotes -gt $methodBeforeNumberVotes) {
+                $preferred = @($closest | Where-Object { $_.Position -gt $number.Position })
+                if ($preferred.Count -eq 1) { $chosen = $preferred[0] }
+            }
+            if (-not $chosen) {
+                $pairingAmbiguous = $true
+                continue
+            }
+            $chosen.HasAmount = $true
+            [void]$parts.Add([pscustomobject]@{ Method = $chosen.Method; Amount = [decimal]$number.Amount; Segment = $segmentIndex })
+        }
+    }
+
+    return [pscustomobject]@{
+        RawText = [string]$Text
+        NormalizedText = $normalized
+        DetectedMethods = @($methods.ToArray())
+        MethodOccurrences = $methodOccurrences
+        Parts = $parts
+        UnknownTokens = @($unknown.ToArray())
+        Ambiguous = $ambiguous
+        PairingAmbiguous = $pairingAmbiguous
+        RemainderMentioned = $remainderMentioned
+    }
+}
+
+function New-PaymentSplitResult {
+    param(
+        [string]$Status,
+        [string]$Reason,
+        [string]$RawModeText,
+        [string]$NormalizedText,
+        [string[]]$DetectedMethods,
+        [decimal]$Cash = 0,
+        [decimal]$Card = 0,
+        [decimal]$UPI = 0
+    )
+    return [pscustomobject]@{
+        Status = $Status
+        Reason = $Reason
+        RawModeText = $RawModeText
+        NormalizedText = $NormalizedText
+        DetectedMethods = @($DetectedMethods)
+        Cash = $Cash
+        Card = $Card
+        UPI = $UPI
+    }
+}
+
+function Resolve-PaymentSplit {
+    param(
+        [string]$RawModeText,
+        [object[]]$Cells,
+        [int]$ModeColumn,
+        [int[]]$ExcludedColumns,
+        [decimal]$PaymentTotal
+    )
+
+    $primary = Get-PaymentTextAnalysis $RawModeText
+    $normalizedTexts = New-Object 'System.Collections.Generic.List[string]'
+    if ($primary.NormalizedText) { [void]$normalizedTexts.Add($primary.NormalizedText) }
+    if ($primary.Ambiguous -or $primary.PairingAmbiguous) {
+        return New-PaymentSplitResult 'Skipped' 'ambiguous split' $RawModeText $primary.NormalizedText $primary.DetectedMethods
+    }
+    if ($primary.UnknownTokens.Count -gt 0) {
+        $unknownText = $primary.UnknownTokens -join ', '
+        return New-PaymentSplitResult 'Unresolved' "Unrecognized payment-mode word(s): $unknownText. Raw mode: '$RawModeText'." $RawModeText $primary.NormalizedText $primary.DetectedMethods
+    }
+    if ($RawModeText.Trim() -and $primary.DetectedMethods.Count -eq 0 -and $primary.Parts.Count -eq 0) {
+        return New-PaymentSplitResult 'Unresolved' "No recognized payment method in raw mode: '$RawModeText'." $RawModeText $primary.NormalizedText @()
+    }
+
+    $analyses = New-Object 'System.Collections.Generic.List[object]'
+    [void]$analyses.Add($primary)
+    foreach ($cell in @($Cells | Sort-Object Column)) {
+        if ([int]$cell.Column -eq $ModeColumn -or $ExcludedColumns -contains [int]$cell.Column) { continue }
+        $cellText = ([string]$cell.Value).Trim()
+        if (-not $cellText) { continue }
+        $analysis = Get-PaymentTextAnalysis $cellText
+        if ($analysis.Ambiguous -or $analysis.PairingAmbiguous) {
+            if ($primary.DetectedMethods.Count -gt 0 -or $analysis.DetectedMethods.Count -gt 0) {
+                return New-PaymentSplitResult 'Skipped' 'ambiguous split' $RawModeText (($normalizedTexts.ToArray() + @($analysis.NormalizedText)) -join ' | ') $analysis.DetectedMethods
+            }
+        }
+        if ($analysis.UnknownTokens.Count -gt 0 -and $primary.DetectedMethods.Count -eq 0) {
+            $unknownText = $analysis.UnknownTokens -join ', '
+            return New-PaymentSplitResult 'Unresolved' "Unrecognized payment-mode word(s) in row details: $unknownText. Raw text: '$cellText'." $RawModeText (($normalizedTexts.ToArray() + @($analysis.NormalizedText)) -join ' | ') $analysis.DetectedMethods
+        }
+        if ($analysis.UnknownTokens.Count -gt 0 -and $analysis.DetectedMethods.Count -gt 0) {
+            $unknownText = $analysis.UnknownTokens -join ', '
+            return New-PaymentSplitResult 'Unresolved' "Unrecognized payment-mode word(s) in row details: $unknownText. Raw text: '$cellText'." $RawModeText (($normalizedTexts.ToArray() + @($analysis.NormalizedText)) -join ' | ') $analysis.DetectedMethods
+        }
+        if ($analysis.DetectedMethods.Count -gt 0 -or $analysis.Parts.Count -gt 0 -or $analysis.RemainderMentioned) {
+            [void]$analyses.Add($analysis)
+            if ($analysis.NormalizedText) { [void]$normalizedTexts.Add($analysis.NormalizedText) }
+        }
+    }
+
+    $cellValues = @{}
+    foreach ($cell in $Cells) { $cellValues[[int]$cell.Column] = [string]$cell.Value }
+    $adjacentAnalyses = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($cell in @($Cells | Sort-Object Column)) {
+        if ($ExcludedColumns -contains [int]$cell.Column) { continue }
+        $labelAnalysis = Get-PaymentTextAnalysis ([string]$cell.Value)
+        if ($labelAnalysis.UnknownTokens.Count -gt 0 -or $labelAnalysis.DetectedMethods.Count -ne 1 -or $labelAnalysis.Parts.Count -gt 0) { continue }
+        $previousColumn = ([int]$cell.Column) - 1
+        $nextColumn = ([int]$cell.Column) + 1
+        $previousText = if ($cellValues.ContainsKey($previousColumn)) { [string]$cellValues[$previousColumn] } else { '' }
+        $nextText = if ($cellValues.ContainsKey($nextColumn)) { [string]$cellValues[$nextColumn] } else { '' }
+        $amountCellPattern = '^\s*(?:(?:\u20B9|INR\s*|RS\.?\s*)?\s*)\d[\d,]*(?:\.\d+)?\s*K?\s*(?:/-)?\s*$'
+        $previousIsAmount = (-not ($ExcludedColumns -contains $previousColumn)) -and ($previousText -match $amountCellPattern)
+        $nextIsAmount = (-not ($ExcludedColumns -contains $nextColumn)) -and ($nextText -match $amountCellPattern)
+        $neighborText = ''
+        if ($previousIsAmount -and $nextIsAmount) {
+            $afterNextColumn = ([int]$cell.Column) + 2
+            $afterNextAnalysis = if ($cellValues.ContainsKey($afterNextColumn)) { Get-PaymentTextAnalysis ([string]$cellValues[$afterNextColumn]) } else { $null }
+            if ($afterNextAnalysis -and $afterNextAnalysis.DetectedMethods.Count -eq 1) { $neighborText = $previousText } else { $neighborText = $nextText }
+        } elseif ($nextIsAmount) {
+            $neighborText = $nextText
+        } elseif ($previousIsAmount) {
+            $neighborText = $previousText
+        }
+        if (-not $neighborText) { continue }
+        $pairAnalysis = Get-PaymentTextAnalysis (($labelAnalysis.DetectedMethods[0]) + ' ' + $neighborText)
+        if ($pairAnalysis.Parts.Count -gt 0) {
+            [void]$adjacentAnalyses.Add($pairAnalysis)
+            [void]$analyses.Add($pairAnalysis)
+            [void]$normalizedTexts.Add($pairAnalysis.NormalizedText)
+        }
+    }
+
+    $detectedMethods = New-Object 'System.Collections.Generic.List[string]'
+    $allParts = New-Object 'System.Collections.Generic.List[object]'
+    $primaryPartMethods = @{}
+    foreach ($analysis in $analyses) {
+        foreach ($method in $analysis.DetectedMethods) {
+            if (-not $detectedMethods.Contains([string]$method)) { [void]$detectedMethods.Add([string]$method) }
+        }
+        if ($analysis -eq $primary) {
+            foreach ($part in $analysis.Parts) {
+                [void]$allParts.Add($part)
+                $primaryPartMethods[$part.Method] = $true
+            }
+        }
+    }
+    foreach ($analysis in $analyses) {
+        if ($analysis -eq $primary) { continue }
+        foreach ($part in $analysis.Parts) {
+            if (-not $primaryPartMethods.ContainsKey($part.Method)) { [void]$allParts.Add($part) }
+        }
+    }
+
+    $remainderMentioned = $false
+    foreach ($analysis in $analyses) { if ($analysis.RemainderMentioned) { $remainderMentioned = $true } }
+    $normalizedText = (($normalizedTexts.ToArray() | Where-Object { $_ }) -join ' | ')
+    if ($detectedMethods.Count -eq 0) {
+        $rawDetail = if ($RawModeText.Trim()) { $RawModeText } else { ($analyses | Where-Object { $_.RawText } | ForEach-Object { $_.RawText }) -join ' | ' }
+        return New-PaymentSplitResult 'Unresolved' "No recognized payment method in raw text: '$rawDetail'." $RawModeText $normalizedText @()
+    }
+
+    $cash = [decimal]0
+    $card = [decimal]0
+    $upi = [decimal]0
+    $methodsWithAmounts = @{}
+    foreach ($part in $allParts) {
+        $methodsWithAmounts[$part.Method] = $true
+        switch ($part.Method) {
+            'CASH' { $cash += [decimal]$part.Amount }
+            'CARD' { $card += [decimal]$part.Amount }
+            'UPI' { $upi += [decimal]$part.Amount }
+        }
+    }
+    $explicitTotal = $cash + $card + $upi
+    $missingMethods = @($detectedMethods | Where-Object { -not $methodsWithAmounts.ContainsKey($_) })
+    if ($detectedMethods.Count -eq 1 -and $allParts.Count -eq 0) {
+        switch ($detectedMethods[0]) {
+            'CASH' { $cash = $PaymentTotal }
+            'CARD' { $card = $PaymentTotal }
+            'UPI' { $upi = $PaymentTotal }
+        }
+        if ($remainderMentioned) {
+            return New-PaymentSplitResult 'AutoRemainder' $null $RawModeText $normalizedText $detectedMethods.ToArray() $cash $card $upi
+        }
+        return New-PaymentSplitResult 'Auto' $null $RawModeText $normalizedText $detectedMethods.ToArray() $cash $card $upi
+    }
+    if ($missingMethods.Count -eq 1) {
+        $remainder = $PaymentTotal - $explicitTotal
+        if ($remainder -le 0) {
+            return New-PaymentSplitResult 'Skipped' "The remaining split for $($missingMethods[0]) must be greater than zero; payment total INR $PaymentTotal, named parts INR $explicitTotal." $RawModeText $normalizedText $detectedMethods.ToArray() $cash $card $upi
+        }
+        switch ($missingMethods[0]) {
+            'CASH' { $cash += $remainder }
+            'CARD' { $card += $remainder }
+            'UPI' { $upi += $remainder }
+        }
+        return New-PaymentSplitResult 'AutoRemainder' $null $RawModeText $normalizedText $detectedMethods.ToArray() $cash $card $upi
+    }
+    if ($missingMethods.Count -gt 1) {
+        return New-PaymentSplitResult 'Skipped' 'split amounts missing' $RawModeText $normalizedText $detectedMethods.ToArray() $cash $card $upi
+    }
+    if ($explicitTotal -ne $PaymentTotal) {
+        return New-PaymentSplitResult 'Skipped' "Payment total INR $PaymentTotal; split amounts found INR $explicitTotal." $RawModeText $normalizedText $detectedMethods.ToArray() $cash $card $upi
+    }
+    return New-PaymentSplitResult 'Auto' $null $RawModeText $normalizedText $detectedMethods.ToArray() $cash $card $upi
 }
 
 function Convert-PersonName {
@@ -387,14 +768,19 @@ function Get-SourceRecords {
         $needed = @($mapCols.Values | Where-Object { $_ -gt 0 } | Select-Object -Unique)
         $records = New-Object 'System.Collections.Generic.List[object]'
         $unresolved = New-Object 'System.Collections.Generic.List[object]'
+        $skipped = New-Object 'System.Collections.Generic.List[object]'
+        $paymentRows = New-Object 'System.Collections.Generic.List[object]'
 
         foreach ($row in $rows) {
             $rowNo = [int]$row.GetAttribute('r')
             if ($rowNo -le $header.RowNumber) { continue }
             $values = @{}
+            $rowCells = New-Object 'System.Collections.Generic.List[object]'
             foreach ($cell in $row.SelectNodes('./m:c', $ns)) {
                 $colNo = Get-ColumnNumber $cell.GetAttribute('r')
-                if ($needed -contains $colNo) { $values[$colNo] = Get-CellValue $cell $shared $ns }
+                $cellValue = Get-CellValue $cell $shared $ns
+                [void]$rowCells.Add([pscustomobject]@{ Column = $colNo; Value = [string]$cellValue })
+                if ($needed -contains $colNo) { $values[$colNo] = $cellValue }
             }
             $rawDate = [string]$values[$mapCols['Date']]
             if (-not $rawDate.Trim()) { continue }
@@ -426,35 +812,66 @@ function Get-SourceRecords {
                 [void]$unresolved.Add([pscustomobject]@{ Row = $rowNo; Reason = 'Attendee first name is blank.' })
                 continue
             }
-            $mode = Get-PaymentCategory ([string]$values[$mapCols['Mode']])
-            if ($mode.Error) {
-                [void]$unresolved.Add([pscustomobject]@{ Row = $rowNo; Reason = $mode.Error })
-                continue
-            }
             $time = Convert-SourceTime ([string]$values[$mapCols['Time']])
             if ($null -eq $time) {
                 [void]$unresolved.Add([pscustomobject]@{ Row = $rowNo; Reason = 'Time is blank or unreadable.' })
                 continue
             }
+            $rawModeText = [string]$values[$mapCols['Mode']]
+            $split = Resolve-PaymentSplit -RawModeText $rawModeText -Cells $rowCells.ToArray() -ModeColumn ([int]$mapCols['Mode']) `
+                -ExcludedColumns @($mapCols['Date'], $mapCols['Time'], $mapCols['Name'], $mapCols['Amount'], $mapCols['Attendee']) `
+                -PaymentTotal ([decimal]$payment.Amount)
+            $paymentRow = [pscustomobject]@{
+                Row = $rowNo
+                Name = $customerName
+                PaymentTotal = [decimal]$payment.Amount
+                RawModeText = $split.RawModeText
+                NormalizedText = $split.NormalizedText
+                DetectedMethods = @($split.DetectedMethods)
+                Cash = [decimal]$split.Cash
+                Card = [decimal]$split.Card
+                UPI = [decimal]$split.UPI
+                Status = $split.Status
+                Reason = $split.Reason
+            }
+            [void]$paymentRows.Add($paymentRow)
 
-            $particulars = "$customerName - $rowNo - $($mode.Display)"
+            if ($split.Status -eq 'Unresolved') {
+                [void]$unresolved.Add([pscustomobject]@{ Row = $rowNo; Reason = $split.Reason; RawModeText = $rawModeText })
+                continue
+            }
+            if ($split.Status -eq 'Skipped') {
+                [void]$skipped.Add([pscustomobject]@{
+                    Row = $rowNo
+                    Name = $customerName
+                    Time = [decimal]$time
+                    Amount = [decimal]$payment.Amount
+                    Mode = $split.NormalizedText
+                    Attendee = $attendee
+                    Reason = $split.Reason
+                })
+                continue
+            }
+
+            $modeDisplay = $split.DetectedMethods -join '+'
+            $recordCategory = if ($split.DetectedMethods.Count -gt 1) { 'Mixed' } else { [string]$split.DetectedMethods[0] }
+            $particulars = "$customerName - $rowNo - $modeDisplay"
             $record = [ordered]@{
                 SourceRow = $rowNo
                 Time = $time
                 Particulars = $particulars
-                Cash = [decimal]0
-                Card = [decimal]0
-                UPI = [decimal]0
+                Cash = [decimal]$split.Cash
+                Card = [decimal]$split.Card
+                UPI = [decimal]$split.UPI
                 Attendee = $attendee
-                Category = $mode.Category
+                Category = $recordCategory
                 Amount = [decimal]$payment.Amount
             }
-            $record[$mode.Category] = [decimal]$payment.Amount
             [void]$records.Add([pscustomobject]$record)
         }
 
         if ($records.Count -gt 50) { throw "Found $($records.Count) paid rows for $($ImportDate.ToString('dd MMM yyyy')); the first-sheet entry area holds 50. No changes were made." }
-        return [pscustomobject]@{ Tab = $tabName; Records = $records; Unresolved = $unresolved }
+        return [pscustomobject]@{ Tab = $tabName; Records = $records; Unresolved = $unresolved; Skipped = $skipped; PaymentRows = $paymentRows }
     } finally {
         $archive.Dispose()
     }
@@ -468,20 +885,24 @@ function Format-Amount {
 function New-ImportSummary {
     param([datetime]$ImportDate, $Data)
     $cash = [decimal]0; $card = [decimal]0; $upi = [decimal]0
+    $mixedCount = 0
     foreach ($record in $Data.Records) {
         $cash += [decimal]$record.Cash
         $card += [decimal]$record.Card
         $upi += [decimal]$record.UPI
+        if ($record.Category -eq 'Mixed') { $mixedCount++ }
     }
     return [pscustomobject]@{
         Date = $ImportDate.ToString('yyyy-MM-dd')
         Sheet = $Data.Tab
         Count = $Data.Records.Count
+        MixedCount = $mixedCount
         Cash = $cash
         Card = $card
         UPI = $upi
         Total = ($cash + $card + $upi)
         Unresolved = $Data.Unresolved.ToArray()
+        Skipped = $Data.Skipped.ToArray()
     }
 }
 
@@ -703,7 +1124,25 @@ function Write-LedgerData {
 function Get-FormattedSummaryText {
     param([datetime]$ImportDate, $Data)
     $summary = New-ImportSummary $ImportDate $Data
-    return "Date: $($ImportDate.ToString('dd MMM yyyy'))`r`nSource tab: $($Data.Tab)`r`nPaid entries: $($summary.Count)`r`nCash in: INR $(Format-Amount $summary.Cash)`r`nCard in: INR $(Format-Amount $summary.Card)`r`nUPI/Bank in: INR $(Format-Amount $summary.UPI)`r`nTotal: INR $(Format-Amount $summary.Total)"
+    return "Date: $($ImportDate.ToString('dd MMM yyyy'))`r`nSource tab: $($Data.Tab)`r`nPaid entries to import: $($summary.Count)`r`nMixed-payment rows auto-split from row details: $($summary.MixedCount)`r`nMixed-payment rows still needing review: $($summary.Skipped.Count)`r`nCash in: INR $(Format-Amount $summary.Cash)`r`nCard in: INR $(Format-Amount $summary.Card)`r`nUPI/Bank in: INR $(Format-Amount $summary.UPI)`r`nTotal: INR $(Format-Amount $summary.Total)"
+}
+
+function Get-SkippedPaymentDetails {
+    param($Skipped, [int]$Limit = 25, [int]$BlankRowsAvailable = -1)
+    if (-not $Skipped -or $Skipped.Count -eq 0) { return '' }
+
+    $items = @($Skipped | Select-Object -First $Limit | ForEach-Object {
+        $timeText = [datetime]::MinValue.AddDays([double]$_.Time).ToString('HH:mm')
+        "Row $($_.Row): $($_.Name) | INR $(Format-Amount ([decimal]$_.Amount)) | $($_.Mode) | $timeText | $($_.Attendee) | $($_.Reason)"
+    })
+    $more = if ($Skipped.Count -gt $Limit) { "`r`n...and $($Skipped.Count - $Limit) more. Check those source rows in the Google Sheet." } else { '' }
+    $capacity = ''
+    if ($BlankRowsAvailable -eq 0) {
+        $capacity = "`r`n`r`nThe automatic entries used all 50 ledger rows, so there are no blank entry rows available for these statements."
+    } elseif ($BlankRowsAvailable -gt 0 -and $Skipped.Count -gt $BlankRowsAvailable) {
+        $capacity = "`r`n`r`nOnly $BlankRowsAvailable blank ledger row(s) remain after the automatic import; the remaining skipped statements will need more ledger rows."
+    }
+    return "`r`n`r`nMixed-payment entries skipped for manual entry:`r`n$($items -join "`r`n")$more$capacity`r`n`r`nEnter these statements manually in the Daily Ledger after confirming each Cash, Card, and UPI/Bank split. The row number refers to the Google Sheet."
 }
 
 $temporarySource = $null
@@ -739,13 +1178,15 @@ try {
     if ($PreviewOnly) {
         $previewRecords = New-Object 'System.Collections.Generic.List[object]'
         foreach ($entry in $data.Records) {
-            [void]$previewRecords.Add([pscustomobject]@{ Row=$entry.SourceRow; Particulars=$entry.Particulars; Mode=$entry.Category; Amount=$entry.Amount; Time=$entry.Time; Attendee=$entry.Attendee })
+            [void]$previewRecords.Add([pscustomobject]@{ Row=$entry.SourceRow; Particulars=$entry.Particulars; Mode=$entry.Category; Amount=$entry.Amount; Cash=$entry.Cash; Card=$entry.Card; UPI=$entry.UPI; Time=$entry.Time; Attendee=$entry.Attendee })
         }
         [pscustomobject]@{
-            Date = $summary.Date; Sheet = $summary.Sheet; Count = $summary.Count
+            Date = $summary.Date; Sheet = $summary.Sheet; Count = $summary.Count; MixedCount = $summary.MixedCount
             Cash = $summary.Cash; Card = $summary.Card; UPI = $summary.UPI; Total = $summary.Total
+            Rows = $data.PaymentRows.ToArray()
             Records = $previewRecords.ToArray()
             Unresolved = $data.Unresolved.ToArray()
+            Skipped = $data.Skipped.ToArray()
         } | ConvertTo-Json -Depth 5
         exit 0
     }
@@ -758,7 +1199,9 @@ try {
         exit 0
     }
     if ($data.Records.Count -eq 0) {
-        Show-Message "No paid entries were found for $($importDate.ToString('dd MMM yyyy')). The ledger was left unchanged." 'No entries found' 'Information'
+        $message = "No supported paid entries were found for $($importDate.ToString('dd MMM yyyy')). The ledger was left unchanged."
+        if ($data.Skipped.Count -gt 0) { $message += Get-SkippedPaymentDetails $data.Skipped }
+        Show-Message $message 'No entries found' 'Information'
         exit 0
     }
 
@@ -772,9 +1215,12 @@ try {
     $backup = Write-LedgerData $TargetPath $importDate $data
     Close-ProgressWindow
     if ($TestWrite) {
-        Write-Output ("TEST WRITE COMPLETE; entries=" + $data.Records.Count + "; backup=" + $backup)
+        Write-Output ("TEST WRITE COMPLETE; entries=" + $data.Records.Count + "; auto-split mixed payments=" + $summary.MixedCount + "; skipped mixed payments=" + $data.Skipped.Count + "; backup=" + $backup)
     } else {
-        Show-Message ("Imported $($data.Records.Count) paid entries for $($importDate.ToString('dd MMM yyyy')).`r`n`r`nBackup: $backup`r`n`r`nOpen the Daily Ledger workbook in Excel to review the entries and do your calculations.") 'Import complete' 'Information'
+        $message = "Imported $($data.Records.Count) paid entries for $($importDate.ToString('dd MMM yyyy')).`r`n`r`nBackup: $backup`r`n`r`nOpen the Daily Ledger workbook in Excel to review the entries and do your calculations."
+        if ($summary.MixedCount -gt 0) { $message += "`r`n`r`nAutomatically split $($summary.MixedCount) mixed-payment row(s) using the amounts written in those rows." }
+        $message += Get-SkippedPaymentDetails $data.Skipped -BlankRowsAvailable (50 - $data.Records.Count)
+        Show-Message $message 'Import complete' 'Information'
     }
 } catch {
     Close-ProgressWindow
